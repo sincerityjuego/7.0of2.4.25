@@ -1,0 +1,554 @@
+// ===== GeoVision Main Application =====
+
+// Configuration
+const CONFIG = {
+    map: {
+        center: [12.8797, 121.7740], // Philippines center
+        zoom: 6,
+        maxZoom: 18,
+        minZoom: 5
+    },
+    philvocs: {
+        // Sample volcano data (in production, fetch from PHILVOCS API)
+        volcanoes: [
+            { name: 'Mayon Volcano', lat: 13.2572, lon: 123.6856, status: 'active', alertLevel: 1 },
+            { name: 'Taal Volcano', lat: 14.0021, lon: 120.9937, status: 'active', alertLevel: 1 },
+            { name: 'Pinatubo', lat: 15.1430, lon: 120.3500, status: 'recent', alertLevel: 0 },
+            { name: 'Kanlaon', lat: 10.4120, lon: 123.1320, status: 'active', alertLevel: 1 },
+            { name: 'Bulusan', lat: 12.7703, lon: 124.0510, status: 'active', alertLevel: 0 }
+        ]
+    },
+    earthquakes: {
+        // Sample earthquake data
+        recent: [
+            { magnitude: 5.2, location: 'Mindanao', lat: 6.9214, lon: 125.0946, depth: 10, time: '2 hours ago' },
+            { magnitude: 4.8, location: 'Luzon', lat: 15.8700, lon: 120.5700, depth: 15, time: '5 hours ago' },
+            { magnitude: 3.9, location: 'Visayas', lat: 11.2403, lon: 124.9750, depth: 8, time: '1 day ago' }
+        ]
+    }
+};
+
+// Global State
+const state = {
+    map: null,
+    layers: {
+        standard: null,
+        satellite: null,
+        buildings3D: null
+    },
+    markers: {
+        earthquakes: [],
+        volcanoes: [],
+        typhoons: []
+    },
+    is3DMode: false,
+    isSatelliteMode: false,
+    userLocation: null,
+    hazardCounts: {
+        critical: 0,
+        high: 0,
+        medium: 0,
+        low: 0
+    }
+};
+
+// ===== Initialization =====
+document.addEventListener('DOMContentLoaded', () => {
+    showLoading();
+    initializeMap();
+    initializeEventListeners();
+    loadDisasterData();
+    loadVolcanoData();
+    initializeAIChat();
+    hideLoading();
+});
+
+// ===== Map Initialization =====
+function initializeMap() {
+    // Create map instance
+    state.map = L.map('map-view', {
+        center: CONFIG.map.center,
+        zoom: CONFIG.map.zoom,
+        maxZoom: CONFIG.map.maxZoom,
+        minZoom: CONFIG.map.minZoom,
+        zoomControl: true
+    });
+
+    // Add standard tile layer
+    state.layers.standard = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '© OpenStreetMap contributors',
+        maxZoom: 19
+    }).addTo(state.map);
+
+    // Add satellite tile layer (hidden by default)
+    state.layers.satellite = L.tileLayer(
+        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        {
+            attribution: '© Esri',
+            maxZoom: 18
+        }
+    );
+
+    // Add scale control
+    L.control.scale({ position: 'bottomright' }).addTo(state.map);
+
+    console.log('Map initialized successfully');
+}
+
+// ===== Event Listeners =====
+function initializeEventListeners() {
+    // Search functionality
+    document.getElementById('search-btn').addEventListener('click', handleSearch);
+    document.getElementById('location-search').addEventListener('keypress', (e) => {
+        if (e.key === 'Enter') handleSearch();
+    });
+
+    // Map controls
+    document.getElementById('toggle-3d').addEventListener('click', toggle3DView);
+    document.getElementById('toggle-satellite').addEventListener('click', toggleSatelliteView);
+    document.getElementById('my-location').addEventListener('click', goToMyLocation);
+    document.getElementById('refresh-data').addEventListener('click', refreshData);
+
+    // Chat controls
+    document.getElementById('chat-send').addEventListener('click', sendChatMessage);
+    document.getElementById('chat-input').addEventListener('keypress', (e) => {
+        if (e.key === 'Enter') sendChatMessage();
+    });
+    document.getElementById('toggle-chat').addEventListener('click', toggleChat);
+
+    // Quick action buttons
+    document.querySelectorAll('.quick-btn').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+            const action = e.target.getAttribute('data-action');
+            handleQuickAction(action);
+        });
+    });
+
+    // Alert close
+    document.querySelector('.alert-close')?.addEventListener('click', hideAlert);
+}
+
+// ===== Load Disaster Data =====
+function loadDisasterData() {
+    // Clear existing markers
+    clearMarkers();
+
+    // Load earthquakes
+    CONFIG.earthquakes.recent.forEach(eq => {
+        addEarthquakeMarker(eq);
+    });
+
+    // Update disasters list
+    updateDisastersList();
+    updateHazardCounts();
+}
+
+// ===== Load Volcano Data (PHILVOCS Integration) =====
+function loadVolcanoData() {
+    const volcanoList = document.getElementById('volcano-list');
+    volcanoList.innerHTML = '';
+
+    if (CONFIG.philvocs.volcanoes.length === 0) {
+        volcanoList.innerHTML = '<p class="loading-text">No volcanoes detected nearby</p>';
+        return;
+    }
+
+    CONFIG.philvocs.volcanoes.forEach(volcano => {
+        // Add volcano marker to map
+        addVolcanoMarker(volcano);
+
+        // Calculate distance from user location (using Philippines center as default)
+        const userLat = state.userLocation?.lat || CONFIG.map.center[0];
+        const userLon = state.userLocation?.lon || CONFIG.map.center[1];
+        const distance = calculateDistance(userLat, userLon, volcano.lat, volcano.lon);
+
+        // Add to sidebar list
+        const volcanoItem = document.createElement('div');
+        volcanoItem.className = 'volcano-item';
+        volcanoItem.innerHTML = `
+            <div class="volcano-name">${volcano.name}</div>
+            <div class="volcano-details">
+                Alert Level: ${volcano.alertLevel} | Distance: ${distance.toFixed(1)} km
+            </div>
+            <span class="volcano-status volcano-status--${volcano.status}">
+                ${volcano.status.toUpperCase()}
+            </span>
+        `;
+        
+        volcanoItem.addEventListener('click', () => {
+            state.map.setView([volcano.lat, volcano.lon], 12);
+        });
+
+        volcanoList.appendChild(volcanoItem);
+    });
+}
+
+// ===== Marker Functions =====
+function addEarthquakeMarker(earthquake) {
+    const severity = getEarthquakeSeverity(earthquake.magnitude);
+    const color = getSeverityColor(severity);
+
+    const marker = L.circleMarker([earthquake.lat, earthquake.lon], {
+        radius: earthquake.magnitude * 2,
+        fillColor: color,
+        color: '#fff',
+        weight: 2,
+        opacity: 1,
+        fillOpacity: 0.7
+    }).addTo(state.map);
+
+    const popupContent = `
+        <div style="min-width: 200px;">
+            <h3 style="margin: 0 0 8px 0; color: #1976D2;">Earthquake</h3>
+            <p style="margin: 4px 0;"><strong>Magnitude:</strong> ${earthquake.magnitude}</p>
+            <p style="margin: 4px 0;"><strong>Location:</strong> ${earthquake.location}</p>
+            <p style="margin: 4px 0;"><strong>Depth:</strong> ${earthquake.depth} km</p>
+            <p style="margin: 4px 0;"><strong>Time:</strong> ${earthquake.time}</p>
+            <p style="margin: 8px 0 0 0; padding: 4px 8px; background: ${color}; color: white; border-radius: 4px; text-align: center;">
+                <strong>${severity.toUpperCase()}</strong>
+            </p>
+        </div>
+    `;
+
+    marker.bindPopup(popupContent);
+    state.markers.earthquakes.push(marker);
+
+    // Update hazard count
+    state.hazardCounts[severity]++;
+}
+
+function addVolcanoMarker(volcano) {
+    const color = volcano.status === 'active' ? '#FF4500' : '#FFA500';
+
+    const marker = L.marker([volcano.lat, volcano.lon], {
+        icon: L.divIcon({
+            className: 'volcano-marker',
+            html: `<div style="
+                width: 24px;
+                height: 24px;
+                background: ${color};
+                border: 3px solid white;
+                border-radius: 50%;
+                box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+            "></div>`,
+            iconSize: [24, 24],
+            iconAnchor: [12, 12]
+        })
+    }).addTo(state.map);
+
+    const popupContent = `
+        <div style="min-width: 200px;">
+            <h3 style="margin: 0 0 8px 0; color: #FF4500;">🌋 ${volcano.name}</h3>
+            <p style="margin: 4px 0;"><strong>Status:</strong> ${volcano.status.toUpperCase()}</p>
+            <p style="margin: 4px 0;"><strong>Alert Level:</strong> ${volcano.alertLevel}</p>
+            <p style="margin: 4px 0;"><strong>Coordinates:</strong> ${volcano.lat.toFixed(4)}, ${volcano.lon.toFixed(4)}</p>
+            <p style="margin: 8px 0 0 0; padding: 4px 8px; background: ${color}; color: white; border-radius: 4px; text-align: center;">
+                <strong>PHILVOCS MONITORED</strong>
+            </p>
+        </div>
+    `;
+
+    marker.bindPopup(popupContent);
+    state.markers.volcanoes.push(marker);
+
+    // Update hazard count based on alert level
+    if (volcano.alertLevel >= 3) {
+        state.hazardCounts.critical++;
+    } else if (volcano.alertLevel === 2) {
+        state.hazardCounts.high++;
+    } else if (volcano.alertLevel === 1) {
+        state.hazardCounts.medium++;
+    } else {
+        state.hazardCounts.low++;
+    }
+}
+
+function clearMarkers() {
+    // Clear all marker arrays
+    Object.values(state.markers).forEach(markerArray => {
+        markerArray.forEach(marker => state.map.removeLayer(marker));
+        markerArray.length = 0;
+    });
+
+    // Reset hazard counts
+    state.hazardCounts = { critical: 0, high: 0, medium: 0, low: 0 };
+}
+
+// ===== UI Update Functions =====
+function updateDisastersList() {
+    const list = document.getElementById('active-disasters-list');
+    list.innerHTML = '';
+
+    if (CONFIG.earthquakes.recent.length === 0) {
+        list.innerHTML = '<p class="loading-text">No recent disasters</p>';
+        return;
+    }
+
+    CONFIG.earthquakes.recent.forEach(eq => {
+        const severity = getEarthquakeSeverity(eq.magnitude);
+        const item = document.createElement('div');
+        item.className = 'disaster-item';
+        item.style.borderLeftColor = getSeverityColor(severity);
+        item.innerHTML = `
+            <div class="disaster-type">Earthquake - M${eq.magnitude}</div>
+            <div class="disaster-details">
+                ${eq.location} • ${eq.depth}km depth<br>
+                ${eq.time}
+            </div>
+        `;
+        
+        item.addEventListener('click', () => {
+            state.map.setView([eq.lat, eq.lon], 10);
+        });
+
+        list.appendChild(item);
+    });
+}
+
+function updateHazardCounts() {
+    document.getElementById('critical-count').textContent = state.hazardCounts.critical;
+    document.getElementById('high-count').textContent = state.hazardCounts.high;
+    document.getElementById('medium-count').textContent = state.hazardCounts.medium;
+    document.getElementById('low-count').textContent = state.hazardCounts.low;
+}
+
+// ===== Map Control Functions =====
+function toggle3DView() {
+    const btn = document.getElementById('toggle-3d');
+    state.is3DMode = !state.is3DMode;
+
+    if (state.is3DMode) {
+        btn.classList.add('active');
+        // In production, integrate OSMBuildings or similar library
+        showAlert('3D view activated! (Integration with OSM Buildings in production)', 'info');
+    } else {
+        btn.classList.remove('active');
+        showAlert('3D view deactivated', 'info');
+    }
+}
+
+function toggleSatelliteView() {
+    const btn = document.getElementById('toggle-satellite');
+    state.isSatelliteMode = !state.isSatelliteMode;
+
+    if (state.isSatelliteMode) {
+        state.map.removeLayer(state.layers.standard);
+        state.map.addLayer(state.layers.satellite);
+        btn.classList.add('active');
+    } else {
+        state.map.removeLayer(state.layers.satellite);
+        state.map.addLayer(state.layers.standard);
+        btn.classList.remove('active');
+    }
+}
+
+function goToMyLocation() {
+    if (navigator.geolocation) {
+        showLoading();
+        navigator.geolocation.getCurrentPosition(
+            (position) => {
+                const lat = position.coords.latitude;
+                const lon = position.coords.longitude;
+                
+                state.userLocation = { lat, lon };
+                state.map.setView([lat, lon], 12);
+                
+                L.marker([lat, lon], {
+                    icon: L.divIcon({
+                        className: 'user-location-marker',
+                        html: '<div style="width: 16px; height: 16px; background: #2196F3; border: 3px solid white; border-radius: 50%; box-shadow: 0 0 10px rgba(33,150,243,0.5);"></div>',
+                        iconSize: [16, 16]
+                    })
+                }).addTo(state.map).bindPopup('Your Location').openPopup();
+                
+                hideLoading();
+                
+                // Reload volcano data with new user location
+                loadVolcanoData();
+            },
+            (error) => {
+                hideLoading();
+                showAlert('Unable to get your location. Please enable location services.', 'error');
+                console.error('Geolocation error:', error);
+            }
+        );
+    } else {
+        showAlert('Geolocation is not supported by your browser', 'error');
+    }
+}
+
+function refreshData() {
+    showLoading();
+    
+    // Simulate data refresh
+    setTimeout(() => {
+        loadDisasterData();
+        loadVolcanoData();
+        hideLoading();
+        showAlert('Data refreshed successfully!', 'success');
+    }, 1000);
+}
+
+// ===== Search Functionality =====
+function handleSearch() {
+    const query = document.getElementById('location-search').value.trim();
+    
+    if (!query) {
+        showAlert('Please enter a search query', 'warning');
+        return;
+    }
+
+    // In production, integrate with geocoding API
+    showAlert(Searching for: "${query}"... (Geocoding API integration required), 'info');
+    
+    // Simulate search for demo
+    if (query.toLowerCase().includes('manila')) {
+        state.map.setView([14.5995, 120.9842], 11);
+    } else if (query.toLowerCase().includes('cebu')) {
+        state.map.setView([10.3157, 123.8854], 11);
+    } else if (query.toLowerCase().includes('davao')) {
+        state.map.setView([7.1907, 125.4553], 11);
+    }
+}
+
+// ===== AI Chat Functions =====
+function initializeAIChat() {
+    // Initial greeting already in HTML
+    console.log('AI Vision initialized');
+}
+
+function sendChatMessage() {
+    const input = document.getElementById('chat-input');
+    const message = input.value.trim();
+
+    if (!message) return;
+
+    // Add user message
+    addChatMessage('user', message);
+    input.value = '';
+
+    // Simulate AI response
+    setTimeout(() => {
+        const response = generateAIResponse(message);
+        addChatMessage('ai', response);
+    }, 1000);
+}
+
+function addChatMessage(sender, text) {
+    const messagesContainer = document.getElementById('chat-messages');
+    const messageDiv = document.createElement('div');
+    messageDiv.className = chat-message chat-message--${sender};
+    
+    const avatar = sender === 'ai' ? 'AI' : 'YOU';
+    
+    messageDiv.innerHTML = `
+        <div class="message-avatar">${avatar}</div>
+        <div class="message-content">${text}</div>
+    `;
+    
+    messagesContainer.appendChild(messageDiv);
+    messagesContainer.scrollTop = messagesContainer.scrollHeight;
+}
+
+function generateAIResponse(message) {
+    const lowerMessage = message.toLowerCase();
+    
+    if (lowerMessage.includes('disaster') || lowerMessage.includes('active')) {
+        return I've detected ${CONFIG.earthquakes.recent.length} recent earthquakes and ${CONFIG.philvocs.volcanoes.filter(v => v.status === 'active').length} active volcanoes in the region. The most significant event is a magnitude ${CONFIG.earthquakes.recent[0].magnitude} earthquake in ${CONFIG.earthquakes.recent[0].location}. Would you like detailed safety recommendations?;
+    } else if (lowerMessage.includes('risk') || lowerMessage.includes('hazard')) {
+        return Based on current data, areas near active volcanoes like Taal and Mayon show elevated risk levels. I recommend reviewing evacuation routes and emergency preparedness plans. Would you like me to highlight high-risk zones on the map?;
+    } else if (lowerMessage.includes('safety') || lowerMessage.includes('recommendation')) {
+        return Safety recommendations for your area:\n\n1. Keep emergency supplies ready (food, water, first aid)\n2. Know your nearest evacuation center\n3. Stay informed through official channels\n4. Have a family emergency plan\n\nWould you like specific architectural safety solutions for disaster-resistant construction?;
+    } else if (lowerMessage.includes('evacuation') || lowerMessage.includes('route')) {
+        return Evacuation routes have been calculated based on your location. The nearest designated evacuation center is approximately 2.3 km away. I can overlay the optimal routes on the map and provide turn-by-turn directions. Would you like me to proceed?;
+    } else if (lowerMessage.includes('volcano')) {
+        return Currently monitoring ${CONFIG.philvocs.volcanoes.length} volcanoes via PHILVOCS integration. Active volcanoes include Mayon (Alert Level 1), Taal (Alert Level 1), and Kanlaon (Alert Level 1). Would you like detailed information about a specific volcano?;
+    } else if (lowerMessage.includes('weather')) {
+        return Weather monitoring shows normal conditions in most regions. However, I recommend staying updated on tropical cyclone forecasts during typhoon season. Would you like me to enable real-time weather alerts?;
+    } else {
+        return I can help you with:\n• Disaster monitoring and alerts\n• Risk assessments and vulnerability profiles\n• Safety recommendations and evacuation planning\n• Architectural solutions for disaster resilience\n• Real-time weather and seismic data\n\nWhat specific information do you need?;
+    }
+}
+
+function handleQuickAction(action) {
+    document.getElementById('chat-input').value = action;
+    sendChatMessage();
+}
+
+function toggleChat() {
+    const chatBody = document.getElementById('chat-body');
+    chatBody.style.display = chatBody.style.display === 'none' ? 'flex' : 'none';
+}
+
+// ===== Utility Functions =====
+function calculateDistance(lat1, lon1, lat2, lon2) {
+    const R = 6371; // Earth's radius in km
+    const dLat = toRadians(lat2 - lat1);
+    const dLon = toRadians(lon2 - lon1);
+    
+    const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+              Math.cos(toRadians(lat1)) * Math.cos(toRadians(lat2)) *
+              Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return R * c;
+}
+
+function toRadians(degrees) {
+    return degrees * (Math.PI / 180);
+}
+
+function getEarthquakeSeverity(magnitude) {
+    if (magnitude >= 7.0) return 'critical';
+    if (magnitude >= 6.0) return 'high';
+    if (magnitude >= 4.0) return 'medium';
+    return 'low';
+}
+
+function getSeverityColor(severity) {
+    const colors = {
+        critical: '#D32F2F',
+        high: '#FF5722',
+        medium: '#FFC107',
+        low: '#4CAF50'
+    };
+    return colors[severity] || '#757575';
+}
+
+function showLoading() {
+    document.getElementById('loading-overlay').classList.remove('hidden');
+}
+
+function hideLoading() {
+    document.getElementById('loading-overlay').classList.add('hidden');
+}
+
+function showAlert(message, type = 'info') {
+    const alertEl = document.getElementById('alert-notification');
+    const alertText = document.getElementById('alert-text');
+    
+    const colors = {
+        success: '#4CAF50',
+        error: '#F44336',
+        warning: '#FF9800',
+        info: '#2196F3'
+    };
+    
+    alertEl.style.background = colors[type] || colors.info;
+    alertText.textContent = message;
+    alertEl.classList.remove('hidden');
+    
+    // Auto-hide after 5 seconds
+    setTimeout(() => {
+        hideAlert();
+    }, 5000);
+}
+
+function hideAlert() {
+    document.getElementById('alert-notification').classList.add('hidden');
+}
+
+// ===== Console Log =====
+console.log('%c🌍 GeoVision Initialized', 'color: #2196F3; font-size: 16px; font-weight: bold;');
+console.log('Spatial Analysis & Disaster Management Platform v1.0');
+Write to Acezabella Juego
